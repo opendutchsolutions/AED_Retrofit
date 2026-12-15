@@ -31,7 +31,9 @@
 #include <ble/att_server.h>
 #include <btstack.h>
 #include <string.h>
+#include <hardware/clocks.h>
 #include <hardware/gpio.h>
+#include <hardware/pwm.h>
 #include <stdio.h>
 
 static const uint8_t LED_PINS[] = {
@@ -39,6 +41,15 @@ static const uint8_t LED_PINS[] = {
     HANDS_OFF_LED_PIN, LOW_BELLY_INDICATOR_PIN, BREAST_INDICATOR_PIN,
     BUZZER_PIN};
 #define NUM_LEDS ((uint8_t)(sizeof(LED_PINS) / sizeof(LED_PINS[0])))
+#define BUZZER_BIT (NUM_LEDS - 1u)
+
+// The buzzer is an active piezo driven straight from the GPIO. Chopping its
+// supply with an inaudible PWM lowers the average drive, which makes the
+// shock beep less shrill. Tune BUZZER_PWM_DUTY_PCT on the real hardware:
+// lower = softer, too low and the buzzer's own oscillator stops sounding.
+#define BUZZER_PWM_FREQ_HZ 25000u
+#define BUZZER_PWM_DUTY_PCT 40u
+static uint16_t _buzzer_pwm_wrap = 0;
 
 static const uint8_t BTN_PINS[] = {SHOCK_BUTTON_PIN, ON_OFF_BUTTON_PIN,
                                    INFO_BUTTON_PIN, CARD_SLOT_PIN,
@@ -95,6 +106,12 @@ static void apply_leds(uint8_t mask) {
   for (uint8_t i = 0; i < NUM_LEDS; i++) {
     gpio_put(LED_PINS[i], (mask >> i) & 1u);
   }
+  // Buzzer pin is muxed to PWM, so the gpio_put above has no effect on it
+  pwm_set_gpio_level(BUZZER_PIN,
+                     ((mask >> BUZZER_BIT) & 1u)
+                         ? (uint16_t)((_buzzer_pwm_wrap + 1u) *
+                                      BUZZER_PWM_DUTY_PCT / 100u)
+                         : 0);
 }
 
 static uint8_t sample_buttons(void) {
@@ -273,9 +290,15 @@ void gatt_service_init(void) {
     gpio_set_drive_strength(LED_PINS[i], GPIO_DRIVE_STRENGTH_2MA);
     gpio_set_slew_rate(LED_PINS[i], GPIO_SLEW_RATE_SLOW);
   }
-  gpio_init(BUZZER_PIN);
-  gpio_set_dir(BUZZER_PIN, GPIO_OUT);
-  gpio_put(BUZZER_PIN, 0);
+  // Buzzer: hardware PWM, off (level 0) until the mask enables it
+  _buzzer_pwm_wrap =
+      (uint16_t)(clock_get_hz(clk_sys) / BUZZER_PWM_FREQ_HZ - 1u);
+  gpio_set_function(BUZZER_PIN, GPIO_FUNC_PWM);
+  pwm_config buzzer_cfg = pwm_get_default_config();
+  pwm_config_set_wrap(&buzzer_cfg, _buzzer_pwm_wrap);
+  pwm_init(pwm_gpio_to_slice_num(BUZZER_PIN), &buzzer_cfg, false);
+  pwm_set_gpio_level(BUZZER_PIN, 0);
+  pwm_set_enabled(pwm_gpio_to_slice_num(BUZZER_PIN), true);
   gpio_set_drive_strength(BUZZER_PIN, GPIO_DRIVE_STRENGTH_8MA);
   gpio_set_slew_rate(BUZZER_PIN, GPIO_SLEW_RATE_SLOW);
 
