@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 
-// Single cropped beats, scheduled individually so the ratio is exact
+// Single cropped beats, mixed into one cycle so the ratio is exact
 const CLICK_BEAT = 'audio/metronome_click.wav';      // one compression click
 const VENT_BEAT = 'audio/ventilation_beat.wav';      // one ventilation tone
 const VENT_PROMPT = 'audio/ventilate_prompt.mp3';    // "ventileren op het ritme" announcement
@@ -30,96 +30,101 @@ export const METRONOME_RATIOS = {
 };
 
 /**
- * CPR metronome built from single beats: each compression schedules one
- * click at the 110/min cadence, each ventilation schedules one tone, and
- * the selected ratio (compressions : ventilations) repeats until stop().
+ * One loopable cycle, starting at the first click: compressions,
+ * ventilation prompt + tones, then the CPR prompt that announces the
+ * next round. Returns the sound offsets (ms) and the loop length (ms).
+ */
+export function cycleLayout({ compressions, ventilations }) {
+  const events = [];
+  for (let i = 0; i < compressions; i++) events.push(['click', i * CLICK_BEAT_MS]);
+  const ventStart = compressions * CLICK_BEAT_MS + 50;
+  events.push(['ventPrompt', ventStart]);
+  const ventBeatsStart = ventStart + VENT_PROMPT_MS + VENT_PROMPT_GAP_MS;
+  for (let j = 0; j < ventilations; j++) events.push(['vent', ventBeatsStart + j * VENT_BEAT_MS]);
+  const cprAt = ventBeatsStart + ventilations * VENT_BEAT_MS + CYCLE_REPOSITION_MS;
+  events.push(['cprPrompt', cprAt]);
+  return { events, lengthMs: cprAt + CPR_PROMPT_MS + CPR_PROMPT_GAP_MS };
+}
+
+const SOURCES = { click: CLICK_BEAT, vent: VENT_BEAT, ventPrompt: VENT_PROMPT, cprPrompt: CPR_PROMPT };
+
+async function decodeAll(ctx) {
+  const entries = await Promise.all(Object.entries(SOURCES).map(async ([k, url]) => {
+    const data = await (await fetch(url)).arrayBuffer();
+    return [k, await ctx.decodeAudioData(data)];
+  }));
+  return Object.fromEntries(entries);
+}
+
+// Mix a whole cycle offline into one buffer: the beats are sample-exact
+// relative to each other, so browser/Bluetooth latency can only shift
+// the cycle as a whole, never the spacing between clicks.
+async function renderCycle(buffers, ratio, sampleRate) {
+  const { events, lengthMs } = cycleLayout(ratio);
+  const off = new OfflineAudioContext(2, Math.ceil(lengthMs / 1000 * sampleRate), sampleRate);
+  for (const [k, at] of events) {
+    const src = off.createBufferSource();
+    src.buffer = buffers[k];
+    src.connect(off.destination);
+    src.start(at / 1000);
+  }
+  return off.startRendering();
+}
+
+/**
+ * CPR metronome: one pre-rendered cycle per ratio (compressions :
+ * ventilations), played as a single looping audio fragment until stop().
  */
 export function useMetronome() {
-  const timersRef = useRef([]);
-  const runningRef = useRef(false);
+  const ctxRef = useRef(null);
+  const buffersRef = useRef(null);
+  const sourceRef = useRef(null);
   const ratioRef = useRef(null);
+  const tokenRef = useRef(0);
 
   const stop = useCallback(() => {
-    runningRef.current = false;
+    tokenRef.current++;
     ratioRef.current = null;
-    timersRef.current.forEach(clearTimeout);
-    timersRef.current = [];
+    try { sourceRef.current?.stop(); } catch { /* not started */ }
+    sourceRef.current = null;
   }, []);
 
-  const start = useCallback((ratio) => {
+  const start = useCallback(async (ratio) => {
     const r = METRONOME_RATIOS[ratio];
     if (!r) return;
     // Idempotent: re-invoking with the ratio that is already running
-    // must never stack a second scheduler on top of the first.
-    if (runningRef.current && ratioRef.current === ratio) return;
+    // must never stack a second loop on top of the first.
+    if (ratioRef.current === ratio) return;
     stop();
-    runningRef.current = true;
     ratioRef.current = ratio;
-
-    // Prototypes are cloned per beat: cloning resets playback to the
-    // start without re-fetching the file. They are preloaded (and once
-    // played muted) so the first audible clone starts instantly.
-    const click = new Audio(CLICK_BEAT);
-    const vent = new Audio(VENT_BEAT);
-    const prompt = new Audio(VENT_PROMPT);
-    click.preload = vent.preload = prompt.preload = 'auto';
-    click.load();
-    vent.load();
-    prompt.load();
-    const warm = (a) => {
-      const w = a.cloneNode(true);
-      w.muted = true;
-      w.play().catch(() => {});
-    };
-    warm(click);
-    warm(vent);
-    warm(prompt);
-
-    const beat = (proto, delayMs) => {
-      timersRef.current.push(setTimeout(() => {
-        if (!runningRef.current) return;
-        const a = proto.cloneNode(true);
-        a.play().catch(() => {});
-      }, delayMs));
-    };
-
-    const cprPrompt = new Audio(CPR_PROMPT);
-    cprPrompt.preload = 'auto';
-    cprPrompt.load();
-    warm(cprPrompt);
-
-    // `announce` plays the CPR voice prompt before the clicks — used on
-    // every cycle except the first, where the step's own audio just
-    // played the prompt.
-    const cycle = (announce) => {
-      if (!runningRef.current) return;
-      const clickStart = announce ? CPR_PROMPT_MS + CPR_PROMPT_GAP_MS : 0;
-      if (announce) {
-        beat(cprPrompt, 0);
-      }
-      for (let i = 0; i < r.compressions; i++) {
-        beat(click, clickStart + i * CLICK_BEAT_MS);
-      }
-      // The ventilations are announced by a voice prompt first; the
-      // ventilation tones start once it has finished.
-      const ventStart = clickStart + r.compressions * CLICK_BEAT_MS + 50;
-      beat(prompt, ventStart);
-      const ventBeatsStart =
-        ventStart + VENT_PROMPT_MS + VENT_PROMPT_GAP_MS;
-      for (let j = 0; j < r.ventilations; j++) {
-        beat(vent, ventBeatsStart + j * VENT_BEAT_MS);
-      }
-      // Room to move back to the chest before the next round
-      const cycleMs =
-        ventBeatsStart + r.ventilations * VENT_BEAT_MS + CYCLE_REPOSITION_MS;
-      timersRef.current.push(setTimeout(() => cycle(true), cycleMs));
-    };
-    // First cycle: wait for the step's spoken CPR prompt + positioning time
-    timersRef.current.push(setTimeout(() => cycle(false), START_DELAY_MS));
+    const token = tokenRef.current;
+    const t0 = performance.now();
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = ctxRef.current ??= new Ctx();
+      await ctx.resume();
+      buffersRef.current ??= await decodeAll(ctx);
+      const cycle = await renderCycle(buffersRef.current, r, ctx.sampleRate);
+      if (token !== tokenRef.current) return; // stopped while preparing
+      const src = ctx.createBufferSource();
+      src.buffer = cycle;
+      src.loop = true;
+      src.connect(ctx.destination);
+      // First cycle: wait for the step's spoken CPR prompt + positioning time
+      const wait = Math.max(0, START_DELAY_MS - (performance.now() - t0));
+      src.start(ctx.currentTime + wait / 1000);
+      sourceRef.current = src;
+    } catch {
+      if (token === tokenRef.current) ratioRef.current = null; // no Web Audio / fetch failed
+    }
   }, [stop]);
 
   // Never leave the metronome running after unmount
-  useEffect(() => stop, [stop]);
+  useEffect(() => () => {
+    stop();
+    ctxRef.current?.close();
+    ctxRef.current = null;
+  }, [stop]);
 
   return { start, stop };
 }
